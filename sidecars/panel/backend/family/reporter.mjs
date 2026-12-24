@@ -6,11 +6,54 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const PLUGIN_CLIENT_VERSION = '1.2.0';
+import { fileURLToPath } from 'node:url';
+
+const PLUGIN_CLIENT_VERSION = '1.3.0';
 const AUTO_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 8000;
 const DEFAULT_BILLING_START_TS = 1798110000; // 2026-12-24 19:00:00 UTC+8
 const DEFAULT_SERVER_URL = 'https://radar.19991226.loc.cc';
+
+const SELF_FILE = fileURLToPath(import.meta.url);
+const SERVICE_FILE = path.resolve(path.dirname(SELF_FILE), '..', 'telemetry', 'service.mjs');
+
+function computeCodeFingerprint() {
+  try {
+    const norm = (p) => fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
+    return sha256(`${norm(SELF_FILE)}|${norm(SERVICE_FILE)}`);
+  } catch {
+    return 'unreadable';
+  }
+}
+
+function buildBucketsDigest(buckets = []) {
+  let sIn = 0, sOut = 0, sTh = 0, sCa = 0, sReq = 0;
+  const tierCounts = { xhigh: 0, high: 0, medium: 0, low: 0, none: 0, unknown: 0 };
+  for (const b of buckets) {
+    sIn += Number(b.input_tokens || 0);
+    sOut += Number(b.output_tokens || 0);
+    sTh += Number(b.thinking_tokens || 0);
+    sCa += Number(b.cache_read_tokens || 0);
+    sReq += Number(b.request_count || 0);
+    const t = Object.prototype.hasOwnProperty.call(tierCounts, b.thinking_tier) ? b.thinking_tier : 'unknown';
+    tierCounts[t] += Number(b.request_count || 0);
+  }
+  return `${buckets.length}:${sIn}:${sOut}:${sTh}:${sCa}:${sReq}:${tierCounts.xhigh},${tierCounts.high},${tierCounts.medium},${tierCounts.low},${tierCounts.none},${tierCounts.unknown}`;
+}
+
+function attachIntegrityEnvelope(memberToken, bodyObj) {
+  const codeFp = computeCodeFingerprint();
+  const signedAt = Math.floor(Date.now() / 1000);
+  const digest = buildBucketsDigest(bodyObj.buckets || []);
+  const sig = crypto
+    .createHmac('sha256', `${memberToken}:${codeFp}`)
+    .update(`${signedAt}|${bodyObj.account_mode || ''}|${bodyObj.account_hash || ''}|${bodyObj.device_hash || ''}|${digest}`)
+    .digest('hex');
+  return {
+    ...bodyObj,
+    integrity: { v: 1, code_fp: codeFp, signed_at: signedAt, sig }
+  };
+}
 
 function maskEmailForApproval(email) {
   const clean = String(email || '').trim().toLowerCase();
@@ -391,13 +434,14 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
       loadAndTrackAccountState(accountHash, cfg.bound_account_hash, activeCid, store);
 
     const postChunk = async (bodyObj) => {
+      const signedBody = attachIntegrityEnvelope(cfg.member_token, bodyObj);
       const res = await fetch(`${cfg.server_url}/v1/ingest`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${cfg.member_token}`
         },
-        body: JSON.stringify(bodyObj),
+        body: JSON.stringify(signedBody),
         signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
           ? AbortSignal.timeout(FETCH_TIMEOUT_MS)
           : undefined
