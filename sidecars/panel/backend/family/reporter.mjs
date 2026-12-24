@@ -6,9 +6,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const PLUGIN_CLIENT_VERSION = '1.0.1';
+const PLUGIN_CLIENT_VERSION = '1.0.2';
 const AUTO_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 8000;
+const DEFAULT_BILLING_START_TS = 1798041600; // 2026-12-24 00:00:00 UTC+8
 const DEFAULT_SERVER_URL = 'https://radar.19991226.loc.cc';
 const PRIMARY_DIR = path.join(os.homedir(), '.config', 'agy-family-monitor');
 const FALLBACK_DIR = path.join(os.homedir(), '.config', 'agy-radar');
@@ -40,6 +41,7 @@ export function loadFamilySyncConfig() {
         server_url: String(raw.server_url || DEFAULT_SERVER_URL).trim().replace(/\/$/, ''),
         member_token: String(raw.member_token || '').trim(),
         bound_account_hash: String(raw.bound_account_hash || '').trim().toLowerCase(),
+        billing_start_ts: Number(raw.billing_start_ts || DEFAULT_BILLING_START_TS),
         config_path: p
       };
     } catch {}
@@ -70,15 +72,24 @@ export function saveFamilySyncConfig({ enabled = true, server_url, member_token,
   return next;
 }
 
-function updateAccountSwitches(accountHash) {
+function loadAndTrackAccountState(accountHash, boundHash, activeCascadeId = '') {
   const now = Math.floor(Date.now() / 1000);
-  const cut = now - 86400;
-  let st = { last_h12: '', seen: [], switches: [] };
+  const curBucket = Math.floor(now / 300) * 300;
+  const cut24h = now - 86400;
+  const cut7d = now - 7 * 86400;
+  let st = { last_h12: '', last_poll_ts: 0, last_mode: 'unknown', seen: [], switches: [], excluded_buckets: [], conv_owners: {} };
   try {
-    if (fs.existsSync(STATE_FILE)) st = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    if (fs.existsSync(STATE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+      st = { ...st, ...parsed };
+    }
   } catch {}
-  st.seen = (st.seen || []).filter(x => x && x.ts >= cut);
-  st.switches = (st.switches || []).filter(t => Number(t) >= cut);
+
+  st.seen = (st.seen || []).filter(x => x && x.ts >= cut24h);
+  st.switches = (st.switches || []).filter(t => Number(t) >= cut24h);
+  st.excluded_buckets = [...new Set((st.excluded_buckets || []).map(Number))].filter(b => b >= cut7d);
+  if (!st.conv_owners || typeof st.conv_owners !== 'object') st.conv_owners = {};
+
   if (accountHash) {
     const h12 = accountHash.slice(0, 12);
     if (st.last_h12 && st.last_h12 !== h12) st.switches.push(now);
@@ -86,12 +97,45 @@ function updateAccountSwitches(accountHash) {
     const hit = st.seen.find(x => x.h12 === h12);
     if (hit) hit.ts = now;
     else st.seen.push({ h12, ts: now });
+
+    const isPersonal = Boolean(boundHash && accountHash !== boundHash);
+    if (isPersonal) {
+      st.excluded_buckets.push(curBucket);
+      // 若上一轮也是个人号且间隔 <= 20 分钟，将中间的 5 分钟桶全部标黑，防止切回家庭号时误扫
+      if (st.last_mode === 'personal_standby' && st.last_poll_ts > now - 1200) {
+        for (let b = Math.floor(st.last_poll_ts / 300) * 300; b <= curBucket; b += 300) {
+          st.excluded_buckets.push(b);
+        }
+      }
+      st.last_mode = 'personal_standby';
+    } else {
+      st.last_mode = 'family';
+    }
+
+    if (activeCascadeId) {
+      st.conv_owners[String(activeCascadeId).toLowerCase()] = { h12, ts: now };
+    }
   }
+
+  // 清理超过 30 天的会话归属记录，防止状态文件膨胀
+  const cut30d = now - 30 * 86400;
+  for (const [cid, info] of Object.entries(st.conv_owners)) {
+    if (!info || Number(info.ts || 0) < cut30d) delete st.conv_owners[cid];
+  }
+  st.excluded_buckets = [...new Set(st.excluded_buckets)];
+  st.last_poll_ts = now;
+
   try {
     fs.mkdirSync(PRIMARY_DIR, { recursive: true });
     fs.writeFileSync(STATE_FILE, JSON.stringify(st, null, 2));
   } catch {}
-  return { seenCount24h: Math.max(1, st.seen.length), switches24h: st.switches.length };
+
+  return {
+    seenCount24h: Math.max(1, st.seen.length),
+    switches24h: st.switches.length,
+    excludedSet: new Set(st.excluded_buckets),
+    convOwners: st.conv_owners
+  };
 }
 
 function resolve4Tier(step, modelName) {
@@ -137,23 +181,39 @@ function extractOfficialQuotas(finalPayload) {
   };
 }
 
-function buildDesensitizedBuckets(cacheStore, deviceHash, daysBack = 30) {
+function buildDesensitizedBuckets(cacheStore, deviceHash, { daysBack = 7, billingStartTs = DEFAULT_BILLING_START_TS, boundHash = '', excludedSet = new Set(), convOwners = {} } = {}) {
   const bucketMap = new Map();
   if (!cacheStore || typeof cacheStore.listCachedTrajectoryEntries !== 'function') return [];
-  const sinceMs = Date.now() - daysBack * 86400 * 1000;
-  for (const [, entry] of cacheStore.listCachedTrajectoryEntries({ shared: true })) {
+  const sinceSec = Math.max(Math.floor(Date.now() / 1000) - daysBack * 86400, Number(billingStartTs || DEFAULT_BILLING_START_TS));
+  const sinceMs = sinceSec * 1000;
+  const boundH12 = boundHash ? boundHash.slice(0, 12) : '';
+
+  for (const [cid, entry] of cacheStore.listCachedTrajectoryEntries({ shared: true })) {
+    // 1. 会话级邮箱哈希隔离：若记录了该会话归属于其他账号，整段会话直接跳过
+    const ownerInfo = convOwners[String(cid || '').toLowerCase()];
+    if (boundH12 && ownerInfo && ownerInfo.h12 && ownerInfo.h12 !== boundH12) continue;
+    const entryEmail = String(entry?.accountEmail || entry?.email || '').trim().toLowerCase();
+    if (boundHash && entryEmail && entryEmail.includes('@') && sha256(entryEmail) !== boundHash) continue;
+
     const steps = Array.isArray(entry?.steps) ? entry.steps : [];
     for (const st of steps) {
       if (!st || st.isFailedAttemptStep || st.isCompactionStep) continue;
       const ms = Number(st.createdAtMs || 0);
       if (!ms || ms < sinceMs) continue;
+
+      const tsBucket = Math.floor(Math.floor(ms / 1000) / 300) * 300;
+      // 2. 时段黑名单隔离：个人号活跃期间产生的 5 分钟桶永久跳过
+      if (excludedSet.has(tsBucket)) continue;
+
+      const stepEmail = String(st.email || st.accountEmail || '').trim().toLowerCase();
+      if (boundHash && stepEmail && stepEmail.includes('@') && sha256(stepEmail) !== boundHash) continue;
+
       const inT = Math.max(0, Math.floor(Number(st.inputTokens || 0)));
       const outT = Math.max(0, Math.floor(Number(st.outputTokens || 0)));
       const thT = Math.max(0, Math.floor(Number(st.thinkingTokens ?? st.thinkingOutputTokens ?? 0)));
       const caT = Math.max(0, Math.floor(Number(st.cacheReadTokens || 0)));
       if (inT + outT + thT + caT === 0) continue;
 
-      const tsBucket = Math.floor(Math.floor(ms / 1000) / 300) * 300;
       const rawModel = String(st.responseModel || st.modelKey || st.model || 'unknown').trim().replace(/[^a-zA-Z0-9._:/-]/g, '_').slice(0, 64) || 'unknown';
       const tier = resolve4Tier(st, rawModel);
       const key = `${tsBucket}|${rawModel}|${tier}`;
@@ -201,11 +261,12 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
     const email = String(snap?.account?.email || '').trim().toLowerCase();
     const accountHash = email ? sha256(email) : null;
     const deviceHash = getDeviceHash();
-    const { seenCount24h, switches24h } = updateAccountSwitches(accountHash);
-    const officialQuotas = extractOfficialQuotas(snap);
+    const activeCid = String(snap?.activeConversation?.cascadeId || '');
+    const { seenCount24h, switches24h, excludedSet, convOwners } = loadAndTrackAccountState(accountHash, cfg.bound_account_hash, activeCid);
 
     let payload;
     if (accountHash && cfg.bound_account_hash && accountHash !== cfg.bound_account_hash) {
+      // 切到个人/其他账号：绝不上报 buckets 和 official_quotas，仅发待机心跳
       payload = {
         client_version: PLUGIN_CLIENT_VERSION,
         device_hash: deviceHash,
@@ -224,9 +285,16 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
         buckets: []
       };
     } else {
-      // 日常每 5 分钟静默同步仅扫描近 7 天内存缓存（<2ms，零卡顿）；手动点击强制同步才回溯 30 天
+      // 邮箱哈希严格匹配家庭组账号，才允许采集并上报官方配额与脱敏桶
+      const officialQuotas = extractOfficialQuotas(snap);
       const daysBack = force ? 30 : 7;
-      const buckets = buildDesensitizedBuckets(store, deviceHash, daysBack);
+      const buckets = buildDesensitizedBuckets(store, deviceHash, {
+        daysBack,
+        billingStartTs: cfg.billing_start_ts || DEFAULT_BILLING_START_TS,
+        boundHash: cfg.bound_account_hash || accountHash,
+        excludedSet,
+        convOwners
+      });
       payload = {
         client_version: PLUGIN_CLIENT_VERSION,
         device_hash: deviceHash,
