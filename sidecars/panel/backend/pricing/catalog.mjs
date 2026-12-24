@@ -782,10 +782,8 @@ rebuildActiveCatalog();
  */
 export function getCloudStatus() {
   const currentPluginVersion = readInstalledPluginVersion();
-  const rawLatest = cloudSyncState.latestPluginVersion || currentPluginVersion;
-  const latestPluginVersion =
-    compareSemver(rawLatest, currentPluginVersion) > 0 ? rawLatest : currentPluginVersion;
-  const updateAvailable = compareSemver(latestPluginVersion, currentPluginVersion) > 0;
+  const latestPluginVersion = currentPluginVersion;
+  const updateAvailable = false;
   return {
     currentPluginVersion,
     latestPluginVersion,
