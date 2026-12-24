@@ -6,11 +6,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const PLUGIN_CLIENT_VERSION = '1.1.0';
+const PLUGIN_CLIENT_VERSION = '1.2.0';
 const AUTO_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 8000;
 const DEFAULT_BILLING_START_TS = 1798110000; // 2026-12-24 19:00:00 UTC+8
 const DEFAULT_SERVER_URL = 'https://radar.19991226.loc.cc';
+
+function maskEmailForApproval(email) {
+  const clean = String(email || '').trim().toLowerCase();
+  const at = clean.indexOf('@');
+  if (at <= 0) return '';
+  const local = clean.slice(0, at);
+  const domain = clean.slice(at);
+  if (local.length <= 2) return local[0] + '***' + domain;
+  if (local.length <= 4) return local.slice(0, 2) + '***' + domain;
+  return local.slice(0, 2) + '***' + local.slice(-2) + domain;
+}
 
 function normalizePoolKey(raw) {
   const s = String(raw || '').toLowerCase().trim();
@@ -49,21 +60,25 @@ export function loadFamilySyncConfig() {
         server_url: String(raw.server_url || DEFAULT_SERVER_URL).trim().replace(/\/$/, ''),
         member_token: String(raw.member_token || '').trim(),
         bound_account_hash: String(raw.bound_account_hash || '').trim().toLowerCase(),
+        group_id: String(raw.group_id || '').trim(),
         billing_start_ts: Number(raw.billing_start_ts || DEFAULT_BILLING_START_TS),
         config_path: p
       };
     } catch {}
   }
+  // 零配置默认启用自动认领：装完插件无需手填 Token，自动连向组长网站完成归组或发入组申请
   return {
-    enabled: false,
+    enabled: true,
     server_url: DEFAULT_SERVER_URL,
     member_token: '',
     bound_account_hash: '',
+    group_id: '',
+    billing_start_ts: DEFAULT_BILLING_START_TS,
     config_path: PRIMARY_CFG
   };
 }
 
-export function saveFamilySyncConfig({ enabled = true, server_url, member_token, email, bound_account_hash }) {
+export function saveFamilySyncConfig({ enabled = true, server_url, member_token, email, bound_account_hash, group_id, billing_start_ts }) {
   const prev = loadFamilySyncConfig();
   const cleanEmail = String(email || '').trim().toLowerCase();
   const nextHash = cleanEmail
@@ -72,8 +87,10 @@ export function saveFamilySyncConfig({ enabled = true, server_url, member_token,
   const next = {
     enabled: Boolean(enabled),
     server_url: String(server_url || prev.server_url || DEFAULT_SERVER_URL).trim().replace(/\/$/, ''),
-    member_token: String(member_token || prev.member_token || '').trim(),
-    bound_account_hash: nextHash
+    member_token: member_token !== undefined ? String(member_token || '').trim() : prev.member_token,
+    bound_account_hash: nextHash,
+    group_id: group_id !== undefined ? String(group_id || '').trim() : (prev.group_id || ''),
+    billing_start_ts: Number(billing_start_ts || prev.billing_start_ts || DEFAULT_BILLING_START_TS)
   };
   fs.mkdirSync(PRIMARY_DIR, { recursive: true, mode: 0o700 });
   fs.writeFileSync(PRIMARY_CFG, JSON.stringify(next, null, 2), { mode: 0o600 });
@@ -304,9 +321,9 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
   if (finalPayload) syncRuntime.lastSnapshot = finalPayload;
   if (cacheStore) syncRuntime.lastCacheStore = cacheStore;
 
-  const cfg = loadFamilySyncConfig();
-  if (!cfg.enabled || !cfg.server_url || !cfg.member_token) {
-    return { ok: false, skipped: 'not_configured' };
+  let cfg = loadFamilySyncConfig();
+  if (!cfg.enabled || !cfg.server_url) {
+    return { ok: false, skipped: 'disabled' };
   }
   const nowMs = Date.now();
   if (!force && (syncRuntime.inFlight || nowMs - syncRuntime.lastAttemptMs < AUTO_SYNC_INTERVAL_MS)) {
@@ -321,6 +338,54 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
     const email = String(snap?.account?.email || '').trim().toLowerCase();
     const accountHash = email ? sha256(email) : null;
     const deviceHash = getDeviceHash();
+
+    // 零配置自动认领：若尚未拿到 member_token，自动拿当前邮箱 SHA-256 哈希向服务端认领或提交入组申请
+    if (!cfg.member_token) {
+      if (!accountHash) {
+        syncRuntime.lastMode = 'undetected';
+        syncRuntime.lastError = '等待识别本机 Google 账号';
+        return { ok: false, mode: 'undetected' };
+      }
+      const enrollRes = await fetch(`${cfg.server_url}/v1/auto-enroll`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          account_hash: accountHash,
+          masked_email: maskEmailForApproval(email),
+          device_hash: deviceHash,
+          client_version: PLUGIN_CLIENT_VERSION
+        }),
+        signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(FETCH_TIMEOUT_MS)
+          : undefined
+      });
+      const enrollData = await enrollRes.json().catch(() => ({}));
+      if (!enrollRes.ok) {
+        syncRuntime.lastError = enrollData.error || `HTTP ${enrollRes.status}`;
+        return { ok: false, error: syncRuntime.lastError };
+      }
+      if (enrollData.status === 'claimed' && enrollData.member_token) {
+        saveFamilySyncConfig({
+          enabled: true,
+          server_url: cfg.server_url,
+          member_token: enrollData.member_token,
+          bound_account_hash: enrollData.bound_account_hash || accountHash,
+          group_id: enrollData.group_id || '',
+          billing_start_ts: enrollData.billing_start_at || DEFAULT_BILLING_START_TS
+        });
+        cfg = loadFamilySyncConfig();
+        // 自动认领成功后，继续向下立即执行首次正式上报！
+      } else if (enrollData.status === 'pending') {
+        syncRuntime.lastMode = 'pending_approval';
+        syncRuntime.lastError = null;
+        return { ok: true, mode: 'pending_approval', message: enrollData.message };
+      } else {
+        syncRuntime.lastMode = enrollData.status || 'already_claimed';
+        syncRuntime.lastError = enrollData.message || '该邮箱已认领锁定，请联系组长开启「允许重领」';
+        return { ok: false, mode: syncRuntime.lastMode, error: syncRuntime.lastError };
+      }
+    }
+
     const activeCid = String(snap?.activeConversation?.cascadeId || '');
     const { seenCount24h, switches24h, excludedSet, convOwners, lastSuccessBucketTs } =
       loadAndTrackAccountState(accountHash, cfg.bound_account_hash, activeCid, store);
@@ -438,6 +503,7 @@ export function getFamilySyncStatus() {
     configured: Boolean(cfg.enabled && cfg.server_url && cfg.member_token),
     enabled: cfg.enabled,
     server_url: cfg.server_url,
+    group_id: cfg.group_id || '',
     has_token: Boolean(cfg.member_token),
     bound_hash_prefix: cfg.bound_account_hash ? cfg.bound_account_hash.slice(0, 12) : '',
     last_success_ms: syncRuntime.lastSuccessMs,

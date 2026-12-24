@@ -39,9 +39,11 @@
           const r = await post({ __familySyncAction: 'get' });
           const s = r.status || {};
           document.getElementById('agyFamUrl').value = s.server_url || 'https://radar.19991226.loc.cc';
-          const okTxt = s.configured ? (s.last_error ? '⚠️ ' + s.last_error : (s.last_success_ms ? '✅ 已同步 (' + new Date(s.last_success_ms).toLocaleTimeString() + ')' : '🟢 已配置，等待同步')) : '⚪ 未绑定家庭组';
+          const okTxt = s.configured
+            ? (s.last_error ? '⚠️ ' + s.last_error : (s.last_success_ms ? '✅ 已连 [' + (s.group_id || '家庭组') + '] (' + new Date(s.last_success_ms).toLocaleTimeString() + ')' : '🟢 已认领，等待同步'))
+            : (s.last_mode === 'pending_approval' ? '⏳ 已发送入组申请，等待组长分配家庭组' : (s.last_error ? '⚠️ ' + s.last_error : '🔄 准备自动认领家庭组...'));
           stEl.textContent = okTxt + (s.last_accepted_buckets ? ' · 上报 ' + s.last_accepted_buckets + ' 桶' : '');
-          fab.textContent = s.configured ? (s.last_error ? '🛰️ 同步异常' : '🛰️ 家庭组已连') : '🛰️ 家庭组同步';
+          fab.textContent = s.configured ? (s.last_error ? '🛰️ 同步异常' : '🛰️ 家庭组已连') : (s.last_mode === 'pending_approval' ? '⏳ 等待审批' : '🛰️ 家庭组同步');
         } catch { stEl.textContent = '状态读取中...'; }
       }
       fab.onclick = () => { modal.style.display = 'flex'; refreshStatus(); };
