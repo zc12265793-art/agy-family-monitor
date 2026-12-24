@@ -6,11 +6,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const PLUGIN_CLIENT_VERSION = '1.0.2';
+const PLUGIN_CLIENT_VERSION = '1.1.0';
 const AUTO_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 8000;
 const DEFAULT_BILLING_START_TS = 1798110000; // 2026-12-24 19:00:00 UTC+8
 const DEFAULT_SERVER_URL = 'https://radar.19991226.loc.cc';
+
+function normalizePoolKey(raw) {
+  const s = String(raw || '').toLowerCase().trim();
+  if (/claude|sonnet|opus|haiku|anthropic|gpt|codex|openai|(?:^|[-_:/\s])o[134](?:$|[-_:/\s])/.test(s)) {
+    return 'Claude & GPT';
+  }
+  return 'Gemini';
+}
 const PRIMARY_DIR = path.join(os.homedir(), '.config', 'agy-family-monitor');
 const FALLBACK_DIR = path.join(os.homedir(), '.config', 'agy-radar');
 const PRIMARY_CFG = path.join(PRIMARY_DIR, 'config.json');
@@ -67,17 +75,26 @@ export function saveFamilySyncConfig({ enabled = true, server_url, member_token,
     member_token: String(member_token || prev.member_token || '').trim(),
     bound_account_hash: nextHash
   };
-  fs.mkdirSync(PRIMARY_DIR, { recursive: true });
-  fs.writeFileSync(PRIMARY_CFG, JSON.stringify(next, null, 2));
+  fs.mkdirSync(PRIMARY_DIR, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(PRIMARY_CFG, JSON.stringify(next, null, 2), { mode: 0o600 });
   return next;
 }
 
-function loadAndTrackAccountState(accountHash, boundHash, activeCascadeId = '') {
+function loadAndTrackAccountState(accountHash, boundHash, activeCascadeId = '', cacheStore = null) {
   const now = Math.floor(Date.now() / 1000);
   const curBucket = Math.floor(now / 300) * 300;
   const cut24h = now - 86400;
   const cut7d = now - 7 * 86400;
-  let st = { last_h12: '', last_poll_ts: 0, last_mode: 'unknown', seen: [], switches: [], excluded_buckets: [], conv_owners: {} };
+  let st = {
+    last_h12: '',
+    last_poll_ts: 0,
+    last_mode: 'unknown',
+    last_success_bucket_ts: 0,
+    seen: [],
+    switches: [],
+    excluded_buckets: [],
+    conv_owners: {}
+  };
   try {
     if (fs.existsSync(STATE_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
@@ -92,6 +109,8 @@ function loadAndTrackAccountState(accountHash, boundHash, activeCascadeId = '') 
 
   if (accountHash) {
     const h12 = accountHash.slice(0, 12);
+    const prevMode = st.last_mode;
+    const prevPollTs = Number(st.last_poll_ts || 0);
     if (st.last_h12 && st.last_h12 !== h12) st.switches.push(now);
     st.last_h12 = h12;
     const hit = st.seen.find(x => x.h12 === h12);
@@ -101,23 +120,48 @@ function loadAndTrackAccountState(accountHash, boundHash, activeCascadeId = '') 
     const isPersonal = Boolean(boundHash && accountHash !== boundHash);
     if (isPersonal) {
       st.excluded_buckets.push(curBucket);
-      // 若上一轮也是个人号且间隔 <= 20 分钟，将中间的 5 分钟桶全部标黑，防止切回家庭号时误扫
-      if (st.last_mode === 'personal_standby' && st.last_poll_ts > now - 1200) {
-        for (let b = Math.floor(st.last_poll_ts / 300) * 300; b <= curBucket; b += 300) {
-          st.excluded_buckets.push(b);
-        }
+      if (prevMode === 'personal_standby' && prevPollTs > 0) {
+        // 去掉 20 分钟硬上限：只要连续处于个人号态，中间全部 5 分钟桶标黑（单次封顶 24 小时防异常时钟）
+        const spanStart = Math.max(Math.floor(prevPollTs / 300) * 300, curBucket - 86400);
+        for (let b = spanStart; b <= curBucket; b += 300) st.excluded_buckets.push(b);
       }
       st.last_mode = 'personal_standby';
     } else {
+      if (prevMode === 'personal_standby' && prevPollTs > 0) {
+        // 刚从个人号切回家庭号：将上次个人号轮询到切回前的盲区桶标黑，避免无签名个人消耗混入
+        const spanStart = Math.max(Math.floor(prevPollTs / 300) * 300, curBucket - 86400);
+        for (let b = spanStart; b < curBucket; b += 300) st.excluded_buckets.push(b);
+      }
       st.last_mode = 'family';
     }
 
-    if (activeCascadeId) {
-      st.conv_owners[String(activeCascadeId).toLowerCase()] = { h12, ts: now };
+    // Write-Once 会话归属锁定：仅对尚未归属的新会话打上当前账号哈希，绝不被切号后打开旧 Tab 误覆写
+    const tagOnce = (cid) => {
+      const k = String(cid || '').toLowerCase();
+      if (!k) return;
+      if (!st.conv_owners[k]) st.conv_owners[k] = { h12, ts: now };
+      else st.conv_owners[k].ts = now;
+    };
+    if (activeCascadeId) tagOnce(activeCascadeId);
+    if (cacheStore && typeof cacheStore.listCachedTrajectoryEntries === 'function') {
+      for (const [cid, entry] of cacheStore.listCachedTrajectoryEntries({ shared: true })) {
+        const k = String(cid || '').toLowerCase();
+        if (st.conv_owners[k]) continue;
+        const entryEmail = String(entry?.accountEmail || entry?.email || '').trim().toLowerCase();
+        if (entryEmail && entryEmail.includes('@')) {
+          st.conv_owners[k] = { h12: sha256(entryEmail).slice(0, 12), ts: now };
+        } else {
+          // 仅对近 15 分钟内新活跃的会话按当前登录号打标，避免把更早的未知历史误标
+          const steps = Array.isArray(entry?.steps) ? entry.steps : [];
+          const lastMs = steps.length ? Number(steps[steps.length - 1]?.createdAtMs || 0) : 0;
+          if (lastMs && Date.now() - lastMs <= 15 * 60 * 1000) {
+            st.conv_owners[k] = { h12, ts: now };
+          }
+        }
+      }
     }
   }
 
-  // 清理超过 30 天的会话归属记录，防止状态文件膨胀
   const cut30d = now - 30 * 86400;
   for (const [cid, info] of Object.entries(st.conv_owners)) {
     if (!info || Number(info.ts || 0) < cut30d) delete st.conv_owners[cid];
@@ -126,16 +170,27 @@ function loadAndTrackAccountState(accountHash, boundHash, activeCascadeId = '') 
   st.last_poll_ts = now;
 
   try {
-    fs.mkdirSync(PRIMARY_DIR, { recursive: true });
-    fs.writeFileSync(STATE_FILE, JSON.stringify(st, null, 2));
+    fs.mkdirSync(PRIMARY_DIR, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(STATE_FILE, JSON.stringify(st, null, 2), { mode: 0o600 });
   } catch {}
 
   return {
     seenCount24h: Math.max(1, st.seen.length),
     switches24h: st.switches.length,
     excludedSet: new Set(st.excluded_buckets),
-    convOwners: st.conv_owners
+    convOwners: st.conv_owners,
+    lastSuccessBucketTs: Number(st.last_success_bucket_ts || 0)
   };
+}
+
+function recordLastSuccessBucketTs(maxBucketTs) {
+  if (!maxBucketTs || !Number.isFinite(maxBucketTs)) return;
+  try {
+    const st = fs.existsSync(STATE_FILE) ? JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) : {};
+    st.last_success_bucket_ts = Math.max(Number(st.last_success_bucket_ts || 0), Math.floor(maxBucketTs));
+    fs.mkdirSync(PRIMARY_DIR, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(STATE_FILE, JSON.stringify(st, null, 2), { mode: 0o600 });
+  } catch {}
 }
 
 function resolve4Tier(step, modelName) {
@@ -159,41 +214,42 @@ function extractOfficialQuotas(finalPayload) {
   const q = finalPayload?.quotas;
   if (!q) return null;
   const pools = Array.isArray(q.pools) ? q.pools : [];
-  const primary = pools.find(p => p?.poolKey === 'Gemini' && p?.isAvailable)
-    || pools.find(p => p?.isAvailable)
-    || q.activePool
-    || null;
-  const rem5h = primary?.remainingPct ?? q.activePool?.remainingPct ?? null;
-  const reset5h = primary?.resetTime ?? q.activePool?.resetTime ?? null;
-  const remWk = primary?.weeklyRemainingPct ?? q.weekly?.remainingPct ?? null;
-  const resetWk = primary?.weeklyResetTime ?? q.weekly?.resetTime ?? null;
-  if (rem5h === null && remWk === null) return null;
+  const cleanPools = pools.filter(p => p?.isAvailable).map(p => ({
+    pool_key: normalizePoolKey(p.poolKey),
+    remaining_pct: p.remainingPct ?? null,
+    reset_time: p.resetTime || null,
+    weekly_remaining_pct: p.weeklyRemainingPct ?? null,
+    weekly_reset_time: p.weeklyResetTime || null
+  }));
+  // 严格只用 Gemini 池写入顶层 pool_5h / pool_weekly，绝不拿 Claude 池张冠李戴
+  const gemPool = cleanPools.find(p => p.pool_key === 'Gemini') || null;
+  const rem5h = gemPool?.remaining_pct ?? null;
+  const reset5h = gemPool?.reset_time ?? null;
+  const remWk = gemPool?.weekly_remaining_pct ?? null;
+  const resetWk = gemPool?.weekly_reset_time ?? null;
+  if (rem5h === null && remWk === null && cleanPools.length === 0) return null;
   return {
-    pool_5h: rem5h !== null ? { remaining_pct: Number(rem5h), reset_time: reset5h, pool_name: primary?.poolKey || 'Gemini' } : null,
-    pool_weekly: remWk !== null ? { remaining_pct: Number(remWk), reset_time: resetWk, pool_name: primary?.poolKey || 'Gemini' } : null,
-    pools: pools.filter(p => p?.isAvailable).map(p => ({
-      pool_key: p.poolKey,
-      remaining_pct: p.remainingPct ?? null,
-      reset_time: p.resetTime || null,
-      weekly_remaining_pct: p.weeklyRemainingPct ?? null,
-      weekly_reset_time: p.weeklyResetTime || null
-    }))
+    pool_5h: rem5h !== null ? { remaining_pct: Number(rem5h), reset_time: reset5h, pool_name: 'Gemini' } : null,
+    pool_weekly: remWk !== null ? { remaining_pct: Number(remWk), reset_time: resetWk, pool_name: 'Gemini' } : null,
+    pools: cleanPools
   };
 }
 
-function buildDesensitizedBuckets(cacheStore, deviceHash, { daysBack = 7, billingStartTs = DEFAULT_BILLING_START_TS, boundHash = '', excludedSet = new Set(), convOwners = {} } = {}) {
+function buildDesensitizedBuckets(cacheStore, deviceHash, { sinceSec = DEFAULT_BILLING_START_TS, billingStartTs = DEFAULT_BILLING_START_TS, boundHash = '', excludedSet = new Set(), convOwners = {} } = {}) {
   const bucketMap = new Map();
   if (!cacheStore || typeof cacheStore.listCachedTrajectoryEntries !== 'function') return [];
-  const sinceSec = Math.max(Math.floor(Date.now() / 1000) - daysBack * 86400, Number(billingStartTs || DEFAULT_BILLING_START_TS));
-  const sinceMs = sinceSec * 1000;
+  const effectiveSinceSec = Math.max(Number(sinceSec || 0), Number(billingStartTs || DEFAULT_BILLING_START_TS));
+  const sinceMs = effectiveSinceSec * 1000;
   const boundH12 = boundHash ? boundHash.slice(0, 12) : '';
 
   for (const [cid, entry] of cacheStore.listCachedTrajectoryEntries({ shared: true })) {
-    // 1. 会话级邮箱哈希隔离：若记录了该会话归属于其他账号，整段会话直接跳过
-    const ownerInfo = convOwners[String(cid || '').toLowerCase()];
-    if (boundH12 && ownerInfo && ownerInfo.h12 && ownerInfo.h12 !== boundH12) continue;
     const entryEmail = String(entry?.accountEmail || entry?.email || '').trim().toLowerCase();
-    if (boundHash && entryEmail && entryEmail.includes('@') && sha256(entryEmail) !== boundHash) continue;
+    const hasExplicitEntryEmail = Boolean(boundHash && entryEmail && entryEmail.includes('@'));
+    if (hasExplicitEntryEmail && sha256(entryEmail) !== boundHash) continue;
+
+    // 若无显式会话邮箱，则按 Write-Once 会话归属判定
+    const ownerInfo = convOwners[String(cid || '').toLowerCase()];
+    if (!hasExplicitEntryEmail && boundH12 && ownerInfo && ownerInfo.h12 && ownerInfo.h12 !== boundH12) continue;
 
     const steps = Array.isArray(entry?.steps) ? entry.steps : [];
     for (const st of steps) {
@@ -201,13 +257,17 @@ function buildDesensitizedBuckets(cacheStore, deviceHash, { daysBack = 7, billin
       const ms = Number(st.createdAtMs || 0);
       if (!ms || ms < sinceMs) continue;
 
-      const tsBucket = Math.floor(Math.floor(ms / 1000) / 300) * 300;
-      // 2. 时段黑名单隔离：个人号活跃期间产生的 5 分钟桶永久跳过
-      if (excludedSet.has(tsBucket)) continue;
-
+      // 显式邮箱签名判定前置：有明确邮箱签名的 step 绝不被 excludedSet 同桶误杀
       const stepEmail = String(st.email || st.accountEmail || '').trim().toLowerCase();
-      if (boundHash && stepEmail && stepEmail.includes('@') && sha256(stepEmail) !== boundHash) continue;
+      const hasExplicitStepEmail = Boolean(boundHash && stepEmail && stepEmail.includes('@'));
+      if (hasExplicitStepEmail) {
+        if (sha256(stepEmail) !== boundHash) continue;
+      } else if (!hasExplicitEntryEmail) {
+        const tsBucketCheck = Math.floor(Math.floor(ms / 1000) / 300) * 300;
+        if (excludedSet.has(tsBucketCheck)) continue;
+      }
 
+      const tsBucket = Math.floor(Math.floor(ms / 1000) / 300) * 300;
       const inT = Math.max(0, Math.floor(Number(st.inputTokens || 0)));
       const outT = Math.max(0, Math.floor(Number(st.outputTokens || 0)));
       const thT = Math.max(0, Math.floor(Number(st.thinkingTokens ?? st.thinkingOutputTokens ?? 0)));
@@ -237,7 +297,7 @@ function buildDesensitizedBuckets(cacheStore, deviceHash, { daysBack = 7, billin
       bucketMap.set(key, prev);
     }
   }
-  return [...bucketMap.values()].sort((a, b) => b.ts_bucket - a.ts_bucket).slice(0, 1800);
+  return [...bucketMap.values()].sort((a, b) => a.ts_bucket - b.ts_bucket);
 }
 
 export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = false } = {}) {
@@ -262,72 +322,108 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
     const accountHash = email ? sha256(email) : null;
     const deviceHash = getDeviceHash();
     const activeCid = String(snap?.activeConversation?.cascadeId || '');
-    const { seenCount24h, switches24h, excludedSet, convOwners } = loadAndTrackAccountState(accountHash, cfg.bound_account_hash, activeCid);
+    const { seenCount24h, switches24h, excludedSet, convOwners, lastSuccessBucketTs } =
+      loadAndTrackAccountState(accountHash, cfg.bound_account_hash, activeCid, store);
 
-    let payload;
+    const postChunk = async (bodyObj) => {
+      const res = await fetch(`${cfg.server_url}/v1/ingest`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${cfg.member_token}`
+        },
+        body: JSON.stringify(bodyObj),
+        signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(FETCH_TIMEOUT_MS)
+          : undefined
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    };
+
     if (accountHash && cfg.bound_account_hash && accountHash !== cfg.bound_account_hash) {
-      // 切到个人/其他账号：绝不上报 buckets 和 official_quotas，仅发待机心跳
-      payload = {
+      await postChunk({
         client_version: PLUGIN_CLIENT_VERSION,
         device_hash: deviceHash,
         seen_account_count_24h: seenCount24h,
         account_switches_24h: switches24h,
         account_mode: 'personal_standby',
         buckets: []
-      };
-    } else if (!accountHash) {
-      payload = {
+      });
+      syncRuntime.lastSuccessMs = Date.now();
+      syncRuntime.lastMode = 'personal_standby';
+      syncRuntime.lastAcceptedBuckets = 0;
+      syncRuntime.lastError = null;
+      return { ok: true, mode: 'personal_standby', accepted_buckets: 0, has_official_quotas: false };
+    }
+
+    if (!accountHash) {
+      await postChunk({
         client_version: PLUGIN_CLIENT_VERSION,
         device_hash: deviceHash,
         seen_account_count_24h: seenCount24h,
         account_switches_24h: switches24h,
         account_mode: 'undetected',
         buckets: []
-      };
-    } else {
-      // 邮箱哈希严格匹配家庭组账号，才允许采集并上报官方配额与脱敏桶
-      const officialQuotas = extractOfficialQuotas(snap);
-      const daysBack = force ? 30 : 7;
-      const buckets = buildDesensitizedBuckets(store, deviceHash, {
-        daysBack,
-        billingStartTs: cfg.billing_start_ts || DEFAULT_BILLING_START_TS,
-        boundHash: cfg.bound_account_hash || accountHash,
-        excludedSet,
-        convOwners
       });
-      payload = {
+      syncRuntime.lastSuccessMs = Date.now();
+      syncRuntime.lastMode = 'undetected';
+      syncRuntime.lastAcceptedBuckets = 0;
+      syncRuntime.lastError = null;
+      return { ok: true, mode: 'undetected', accepted_buckets: 0, has_official_quotas: false };
+    }
+
+    // 邮箱哈希严格匹配家庭组账号：增量拉取（日常回看上次成功桶前 10 分钟，force 回溯 30 天并分页上传）
+    const officialQuotas = extractOfficialQuotas(snap);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const billingStartTs = cfg.billing_start_ts || DEFAULT_BILLING_START_TS;
+    const sinceSec = force
+      ? Math.max(nowSec - 30 * 86400, billingStartTs)
+      : (lastSuccessBucketTs > 0 ? Math.max(lastSuccessBucketTs - 600, billingStartTs) : Math.max(nowSec - 7 * 86400, billingStartTs));
+
+    const allBuckets = buildDesensitizedBuckets(store, deviceHash, {
+      sinceSec,
+      billingStartTs,
+      boundHash: cfg.bound_account_hash || accountHash,
+      excludedSet,
+      convOwners
+    });
+
+    const BATCH_SIZE = 800;
+    let totalAccepted = 0;
+    const chunks = [];
+    if (allBuckets.length === 0) {
+      chunks.push([]);
+    } else {
+      for (let i = 0; i < allBuckets.length; i += BATCH_SIZE) {
+        chunks.push(allBuckets.slice(i, i + BATCH_SIZE));
+      }
+    }
+
+    for (let idx = 0; idx < chunks.length; idx++) {
+      const isLast = idx === chunks.length - 1;
+      const data = await postChunk({
         client_version: PLUGIN_CLIENT_VERSION,
         device_hash: deviceHash,
         seen_account_count_24h: seenCount24h,
         account_switches_24h: switches24h,
         account_mode: 'family',
         account_hash: accountHash,
-        official_quotas: officialQuotas,
-        buckets
-      };
+        ...(isLast ? { official_quotas: officialQuotas } : {}),
+        buckets: chunks[idx]
+      });
+      totalAccepted += Number(data.accepted_buckets || 0);
     }
 
-    const res = await fetch(`${cfg.server_url}/v1/ingest`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${cfg.member_token}`
-      },
-      body: JSON.stringify(payload),
-      signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-        ? AbortSignal.timeout(FETCH_TIMEOUT_MS)
-        : undefined
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      syncRuntime.lastError = data.error || `HTTP ${res.status}`;
-      return { ok: false, error: syncRuntime.lastError };
-    }
+    const maxTs = allBuckets.length > 0 ? allBuckets[allBuckets.length - 1].ts_bucket : Math.floor(nowSec / 300) * 300;
+    recordLastSuccessBucketTs(maxTs);
+
     syncRuntime.lastSuccessMs = Date.now();
-    syncRuntime.lastMode = payload.account_mode;
-    syncRuntime.lastAcceptedBuckets = Number(data.accepted_buckets || 0);
+    syncRuntime.lastMode = 'family';
+    syncRuntime.lastAcceptedBuckets = totalAccepted;
     syncRuntime.lastError = null;
-    return { ok: true, mode: payload.account_mode, accepted_buckets: syncRuntime.lastAcceptedBuckets, has_official_quotas: Boolean(payload.official_quotas) };
+    return { ok: true, mode: 'family', accepted_buckets: totalAccepted, has_official_quotas: Boolean(officialQuotas) };
   } catch (err) {
     syncRuntime.lastError = err?.message || String(err);
     return { ok: false, error: syncRuntime.lastError };
