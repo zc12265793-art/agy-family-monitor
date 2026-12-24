@@ -427,7 +427,7 @@ export function bootWindowBridgeRuntime({
     .catch(() => {});
   syncFxRates({ force: false }).catch(() => {});
 
-  // 家庭组脱敏遥测后台保活：启动 15 秒后首次静默同步，此后每 5 分钟同步一次（即使面板未打开）
+  // 家庭组脱敏遥测后台保活：启动 30 秒后错峰静默同步，此后严格每 5 分钟同步一次（纯内存轻量扫描，不干扰成员任务）
   const runBgFamilySync = async () => {
     try {
       if (lsRuntimeEndpoint.baseUrl || (await ensureLsEndpointDiscovered({ force: false }))) {
@@ -435,7 +435,7 @@ export function bootWindowBridgeRuntime({
       }
     } catch {}
   };
-  setTimeout(runBgFamilySync, 15_000).unref?.();
+  setTimeout(runBgFamilySync, 30_000).unref?.();
   setInterval(runBgFamilySync, 5 * 60 * 1000).unref?.();
 
   return startDefaultWindowBridge({

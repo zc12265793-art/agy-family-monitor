@@ -6,7 +6,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const PLUGIN_CLIENT_VERSION = '1.0.0';
+const PLUGIN_CLIENT_VERSION = '1.0.1';
+const AUTO_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+const FETCH_TIMEOUT_MS = 8000;
 const DEFAULT_SERVER_URL = 'https://radar.19991226.loc.cc';
 const PRIMARY_DIR = path.join(os.homedir(), '.config', 'agy-family-monitor');
 const FALLBACK_DIR = path.join(os.homedir(), '.config', 'agy-radar');
@@ -187,7 +189,7 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
     return { ok: false, skipped: 'not_configured' };
   }
   const nowMs = Date.now();
-  if (!force && (syncRuntime.inFlight || nowMs - syncRuntime.lastAttemptMs < 90_000)) {
+  if (!force && (syncRuntime.inFlight || nowMs - syncRuntime.lastAttemptMs < AUTO_SYNC_INTERVAL_MS)) {
     return { ok: true, skipped: 'throttled' };
   }
 
@@ -222,7 +224,9 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
         buckets: []
       };
     } else {
-      const buckets = buildDesensitizedBuckets(store, deviceHash, 30);
+      // 日常每 5 分钟静默同步仅扫描近 7 天内存缓存（<2ms，零卡顿）；手动点击强制同步才回溯 30 天
+      const daysBack = force ? 30 : 7;
+      const buckets = buildDesensitizedBuckets(store, deviceHash, daysBack);
       payload = {
         client_version: PLUGIN_CLIENT_VERSION,
         device_hash: deviceHash,
@@ -241,7 +245,10 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${cfg.member_token}`
       },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(FETCH_TIMEOUT_MS)
+        : undefined
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
