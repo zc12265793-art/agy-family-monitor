@@ -9,7 +9,7 @@ import path from 'node:path';
 const PLUGIN_CLIENT_VERSION = '1.0.2';
 const AUTO_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 8000;
-const DEFAULT_BILLING_START_TS = 1798041600; // 2026-12-24 00:00:00 UTC+8
+const DEFAULT_BILLING_START_TS = 1798110000; // 2026-12-24 19:00:00 UTC+8
 const DEFAULT_SERVER_URL = 'https://radar.19991226.loc.cc';
 const PRIMARY_DIR = path.join(os.homedir(), '.config', 'agy-family-monitor');
 const FALLBACK_DIR = path.join(os.homedir(), '.config', 'agy-radar');
