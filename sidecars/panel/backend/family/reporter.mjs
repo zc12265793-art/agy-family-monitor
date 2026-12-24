@@ -8,8 +8,8 @@ import path from 'node:path';
 
 import { fileURLToPath } from 'node:url';
 
-const PLUGIN_CLIENT_VERSION = '1.3.0';
-const AUTO_SYNC_INTERVAL_MS = 5 * 60 * 1000;
+const PLUGIN_CLIENT_VERSION = '1.4.0';
+const AUTO_SYNC_INTERVAL_MS = 4 * 60 * 1000; // 240s 防重入底线，把 300s ± 20s 抖动控制权交给外层调度器
 const FETCH_TIMEOUT_MS = 8000;
 const DEFAULT_BILLING_START_TS = 1798110000; // 2026-12-24 19:00:00 UTC+8
 const DEFAULT_SERVER_URL = 'https://radar.19991226.loc.cc';
@@ -20,38 +20,55 @@ const SERVICE_FILE = path.resolve(path.dirname(SELF_FILE), '..', 'telemetry', 's
 function computeCodeFingerprint() {
   try {
     const norm = (p) => fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
-    return sha256(`${norm(SELF_FILE)}|${norm(SERVICE_FILE)}`);
+    const selfContent = norm(SELF_FILE);
+    const svcContent = fs.existsSync(SERVICE_FILE) ? norm(SERVICE_FILE) : '';
+    return sha256(`${selfContent}|${svcContent}`);
   } catch {
     return 'unreadable';
   }
 }
 
-function buildBucketsDigest(buckets = []) {
-  let sIn = 0, sOut = 0, sTh = 0, sCa = 0, sReq = 0;
-  const tierCounts = { xhigh: 0, high: 0, medium: 0, low: 0, none: 0, unknown: 0 };
-  for (const b of buckets) {
-    sIn += Number(b.input_tokens || 0);
-    sOut += Number(b.output_tokens || 0);
-    sTh += Number(b.thinking_tokens || 0);
-    sCa += Number(b.cache_read_tokens || 0);
-    sReq += Number(b.request_count || 0);
-    const t = Object.prototype.hasOwnProperty.call(tierCounts, b.thinking_tier) ? b.thinking_tier : 'unknown';
-    tierCounts[t] += Number(b.request_count || 0);
-  }
-  return `${buckets.length}:${sIn}:${sOut}:${sTh}:${sCa}:${sReq}:${tierCounts.xhigh},${tierCounts.high},${tierCounts.medium},${tierCounts.low},${tierCounts.none},${tierCounts.unknown}`;
+function buildCanonicalPayloadDigest(bodyObj) {
+  const buckets = Array.isArray(bodyObj.buckets) ? bodyObj.buckets : [];
+  const normBuckets = buckets
+    .map(b => [
+      Number(b.ts_bucket || 0),
+      String(b.model || ''),
+      String(b.thinking_tier || ''),
+      Number(b.input_tokens || 0),
+      Number(b.output_tokens || 0),
+      Number(b.thinking_tokens || 0),
+      Number(b.cache_read_tokens || 0),
+      Number(b.request_count || 0)
+    ].join('|'))
+    .sort()
+    .join(';');
+  const qPools = Array.isArray(bodyObj.official_quotas?.pools)
+    ? bodyObj.official_quotas.pools
+        .map(p => [
+          String(p.pool_key || ''),
+          p.remaining_pct ?? '',
+          p.weekly_remaining_pct ?? '',
+          String(p.reset_time || ''),
+          String(p.weekly_reset_time || '')
+        ].join('|'))
+        .sort()
+        .join(';')
+    : '';
+  return sha256(`B:${normBuckets}#Q:${qPools}`);
 }
 
 function attachIntegrityEnvelope(memberToken, bodyObj) {
   const codeFp = computeCodeFingerprint();
   const signedAt = Math.floor(Date.now() / 1000);
-  const digest = buildBucketsDigest(bodyObj.buckets || []);
+  const digest = buildCanonicalPayloadDigest(bodyObj);
   const sig = crypto
     .createHmac('sha256', `${memberToken}:${codeFp}`)
     .update(`${signedAt}|${bodyObj.account_mode || ''}|${bodyObj.account_hash || ''}|${bodyObj.device_hash || ''}|${digest}`)
     .digest('hex');
   return {
     ...bodyObj,
-    integrity: { v: 1, code_fp: codeFp, signed_at: signedAt, sig }
+    integrity: { v: 2, code_fp: codeFp, signed_at: signedAt, sig }
   };
 }
 
@@ -447,6 +464,10 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
           : undefined
       });
       const data = await res.json().catch(() => ({}));
+      if (res.status === 403 && data.error === 'INVALID_OR_DISABLED_MEMBER_TOKEN') {
+        // 后台重签或换机重置后自动清空本地失效 Token，下一轮自动走 /v1/auto-enroll 自愈
+        saveFamilySyncConfig({ member_token: '' });
+      }
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       return data;
     };
@@ -525,8 +546,11 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
       totalAccepted += Number(data.accepted_buckets || 0);
     }
 
-    const maxTs = allBuckets.length > 0 ? allBuckets[allBuckets.length - 1].ts_bucket : Math.floor(nowSec / 300) * 300;
-    recordLastSuccessBucketTs(maxTs);
+    // 仅在真正有数据桶入库时推进增量游标，防止冷启动 cacheStore 未就绪时把游标推到 now 吞掉前 7 天历史
+    if (allBuckets.length > 0) {
+      const maxTs = allBuckets[allBuckets.length - 1].ts_bucket;
+      recordLastSuccessBucketTs(maxTs);
+    }
 
     syncRuntime.lastSuccessMs = Date.now();
     syncRuntime.lastMode = 'family';
