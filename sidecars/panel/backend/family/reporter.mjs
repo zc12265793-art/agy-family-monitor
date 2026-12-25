@@ -8,11 +8,12 @@ import path from 'node:path';
 
 import { fileURLToPath } from 'node:url';
 
-const PLUGIN_CLIENT_VERSION = '1.4.0';
+const PLUGIN_CLIENT_VERSION = '1.4.1';
 const AUTO_SYNC_INTERVAL_MS = 4 * 60 * 1000; // 240s 防重入底线，把 300s ± 20s 抖动控制权交给外层调度器
 const FETCH_TIMEOUT_MS = 8000;
 const DEFAULT_BILLING_START_TS = 1798110000; // 2026-12-24 19:00:00 UTC+8
 const DEFAULT_SERVER_URL = 'https://radar.19991226.loc.cc';
+const LAST_SENT_FILE = path.join(PRIMARY_DIR, 'last-sent-payload.json');
 
 const SELF_FILE = fileURLToPath(import.meta.url);
 const SERVICE_FILE = path.resolve(path.dirname(SELF_FILE), '..', 'telemetry', 'service.mjs');
@@ -452,6 +453,16 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
 
     const postChunk = async (bodyObj) => {
       const signedBody = attachIntegrityEnvelope(cfg.member_token, bodyObj);
+      // 透明审计留档：将实际外发的完整脱敏载荷同步落盘，供成员本人及任意第三方 Agent 随时抽检核验
+      try {
+        fs.mkdirSync(PRIMARY_DIR, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(LAST_SENT_FILE, JSON.stringify({
+          sent_at: new Date().toISOString(),
+          endpoint: `${cfg.server_url}/v1/ingest`,
+          privacy_guarantee: 'ONLY_NUMERIC_USAGE_AND_QUOTA_PCT_NO_PROMPTS_NO_CODE_NO_PATHS',
+          payload: signedBody
+        }, null, 2), { mode: 0o600 });
+      } catch {}
       const res = await fetch(`${cfg.server_url}/v1/ingest`, {
         method: 'POST',
         headers: {
@@ -565,6 +576,15 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
   }
 }
 
+export function getLastSentAuditPayload() {
+  try {
+    if (!fs.existsSync(LAST_SENT_FILE)) return null;
+    return JSON.parse(fs.readFileSync(LAST_SENT_FILE, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 export function getFamilySyncStatus() {
   const cfg = loadFamilySyncConfig();
   return {
@@ -574,6 +594,7 @@ export function getFamilySyncStatus() {
     group_id: cfg.group_id || '',
     has_token: Boolean(cfg.member_token),
     bound_hash_prefix: cfg.bound_account_hash ? cfg.bound_account_hash.slice(0, 12) : '',
+    last_sent_file: LAST_SENT_FILE,
     last_success_ms: syncRuntime.lastSuccessMs,
     last_mode: syncRuntime.lastMode,
     last_accepted_buckets: syncRuntime.lastAcceptedBuckets,

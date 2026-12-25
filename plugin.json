@@ -1,7 +1,7 @@
 {
   "name": "agy-family-monitor",
   "displayName": "Family Usage Monitor",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "继承 Antigravity Usage Monitor 全部本地监控能力，并支持将脱敏后的 Token、模型、4 档思考强度与官方 5h/周池余量静默同步至家庭组看板（零隐私内容、不限制使用）。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

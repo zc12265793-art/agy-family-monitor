@@ -15,7 +15,7 @@ import {
   executeTelemetryAction,
 } from './telemetry.mjs';
 import { clearTelemetryBuilderMemo, buildTelemetryPayload } from '../telemetry/service.mjs';
-import { getFamilySyncStatus, reportFamilyTelemetry, saveFamilySyncConfig } from '../family/reporter.mjs';
+import { getFamilySyncStatus, getLastSentAuditPayload, reportFamilyTelemetry, saveFamilySyncConfig } from '../family/reporter.mjs';
 import { ensureCliStatusLineConfigured } from '../cli/install.mjs';
 import { ensureCliUsageHookConfigured } from '../cli/usage-hook-config.mjs';
 import { ensureLsEndpointDiscovered } from '../upstream/discovery.mjs';
@@ -255,6 +255,14 @@ export async function dispatchBridgeApiRequest(pathname, method, data, opts = un
             contentType: 'application/json',
             headers: { 'Cache-Control': 'no-store' },
             body: JSON.stringify({ ok: true, status: getFamilySyncStatus() }),
+          };
+        }
+        if (data.__familySyncAction === 'audit') {
+          return {
+            status: 200,
+            contentType: 'application/json',
+            headers: { 'Cache-Control': 'no-store' },
+            body: JSON.stringify({ ok: true, audit: getLastSentAuditPayload(), status: getFamilySyncStatus() }),
           };
         }
         if (data.__familySyncAction === 'save') {
