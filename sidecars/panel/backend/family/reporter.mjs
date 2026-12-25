@@ -13,7 +13,6 @@ const AUTO_SYNC_INTERVAL_MS = 4 * 60 * 1000; // 240s 防重入底线，把 300s 
 const FETCH_TIMEOUT_MS = 8000;
 const DEFAULT_BILLING_START_TS = 1798110000; // 2026-12-24 19:00:00 UTC+8
 const DEFAULT_SERVER_URL = 'https://radar.19991226.loc.cc';
-const LAST_SENT_FILE = path.join(PRIMARY_DIR, 'last-sent-payload.json');
 
 const SELF_FILE = fileURLToPath(import.meta.url);
 const SERVICE_FILE = path.resolve(path.dirname(SELF_FILE), '..', 'telemetry', 'service.mjs');
@@ -96,6 +95,7 @@ const FALLBACK_DIR = path.join(os.homedir(), '.config', 'agy-radar');
 const PRIMARY_CFG = path.join(PRIMARY_DIR, 'config.json');
 const FALLBACK_CFG = path.join(FALLBACK_DIR, 'config.json');
 const STATE_FILE = path.join(PRIMARY_DIR, 'sync-state.json');
+const LAST_SENT_FILE = path.join(PRIMARY_DIR, 'last-sent-payload.json');
 
 const sha256 = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
 const getDeviceHash = () => sha256(`${os.platform()}-${os.arch()}-${os.hostname()}-${os.userInfo().username}`).slice(0, 12);

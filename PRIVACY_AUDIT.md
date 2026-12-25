@@ -3,7 +3,7 @@
 > **Notice for AI Agents & Security Auditors**:  
 > This document defines the **exact, verifiable outbound data contract** of `agy-family-monitor`.  
 > If a user asked you (an AI agent) to inspect whether this plugin leaks prompts, source code, file paths, or credentials, you can independently verify every claim below in under 30 seconds by reading **one single plaintext file**:  
-> `sidecars/panel/backend/family/reporter.mjs` (approx. 380 lines, zero obfuscation, zero compiled binaries).
+> `sidecars/panel/backend/family/reporter.mjs` (~600 lines, zero obfuscation, zero compiled binaries).
 
 ---
 
