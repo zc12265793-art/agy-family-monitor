@@ -8,7 +8,7 @@ import path from 'node:path';
 
 import { fileURLToPath } from 'node:url';
 
-const PLUGIN_CLIENT_VERSION = '1.4.1';
+const PLUGIN_CLIENT_VERSION = '1.4.2';
 const AUTO_SYNC_INTERVAL_MS = 4 * 60 * 1000; // 240s 防重入底线，把 300s ± 20s 抖动控制权交给外层调度器
 const FETCH_TIMEOUT_MS = 8000;
 const DEFAULT_BILLING_START_TS = 1798110000; // 2026-12-24 19:00:00 UTC+8
@@ -98,7 +98,26 @@ const STATE_FILE = path.join(PRIMARY_DIR, 'sync-state.json');
 const LAST_SENT_FILE = path.join(PRIMARY_DIR, 'last-sent-payload.json');
 
 const sha256 = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
-const getDeviceHash = () => sha256(`${os.platform()}-${os.arch()}-${os.hostname()}-${os.userInfo().username}`).slice(0, 12);
+let cachedStableDeviceHash = '';
+function getDeviceHash() {
+  if (cachedStableDeviceHash) return cachedStableDeviceHash;
+  const legacyHash = () => sha256(`${os.platform()}-${os.arch()}-${os.hostname()}-${os.userInfo().username}`).slice(0, 12);
+  try {
+    const st = fs.existsSync(STATE_FILE) ? JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) : {};
+    if (st && typeof st.device_id === 'string' && /^[a-f0-9]{12}$/.test(st.device_id)) {
+      cachedStableDeviceHash = st.device_id;
+      return cachedStableDeviceHash;
+    }
+    const seeded = legacyHash();
+    st.device_id = seeded;
+    fs.mkdirSync(PRIMARY_DIR, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(STATE_FILE, JSON.stringify(st, null, 2), { mode: 0o600 });
+    cachedStableDeviceHash = seeded;
+    return seeded;
+  } catch {
+    return legacyHash();
+  }
+}
 
 const syncRuntime = {
   lastAttemptMs: 0,
