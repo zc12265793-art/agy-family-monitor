@@ -453,7 +453,7 @@ export function bootWindowBridgeRuntime({
   setTimeout(async () => {
     await runBgFamilySync();
     scheduleNextBgSync();
-  }, 30_000 + Math.floor(Math.random() * 20_000)).unref?.();
+  }, 8_000 + Math.floor(Math.random() * 4_000)).unref?.();
 
   return startDefaultWindowBridge({
     handleApiRequest: (pathname, method, data, ctx) =>

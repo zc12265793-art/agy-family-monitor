@@ -6,6 +6,7 @@ import { PLACEHOLDER_MAP } from '../pricing/catalog.mjs';
 import { classifyModelBillingChannel, createStepModelResolver } from '../pricing/model-pricing.mjs';
 import { normalizeUsageOwnerAccount, resolveStepQuotaBillingMs } from '../usage/calculation.mjs';
 import { collectUsageEntriesToAggregate } from '../usage/snapshots.mjs';
+import { loadCliUsageDataset } from '../cli/usage-dataset.mjs';
 
 const sha256 = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
 
@@ -48,6 +49,7 @@ export function collectDesensitizedOfficialBuckets({
   cacheStore = null,
   endpoint = null,
   includeExternalDeepStats = true,
+  includeCliDiskDataset = false,
   resolveStepModel = null,
   modelInputs = null,
   deviceHash,
@@ -71,6 +73,21 @@ export function collectDesensitizedOfficialBuckets({
       if (Array.isArray(agg)) {
         for (const item of agg) {
           const k = String(item?.rawCascadeId || item?.cascadeId || '').toLowerCase();
+          if (k) byCid.set(k, item);
+          else entries.push(item);
+        }
+      }
+    } catch {}
+  }
+  if (includeCliDiskDataset) {
+    try {
+      const cliDs = loadCliUsageDataset({ range: '30d', maxLiveDbScans: 256, nowMs });
+      if (Array.isArray(cliDs?.entries)) {
+        for (const item of cliDs.entries) {
+          const k = String(item?.rawCascadeId || item?.cascadeId || '').toLowerCase();
+          const prev = k ? byCid.get(k) : null;
+          const eSteps = Array.isArray(item?.steps) ? item.steps : [];
+          if (prev && (prev.steps?.length || 0) >= eSteps.length) continue;
           if (k) byCid.set(k, item);
           else entries.push(item);
         }

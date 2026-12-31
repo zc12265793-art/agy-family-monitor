@@ -12,7 +12,7 @@ import { performPluginUpdate } from '../updater/plugin-updater.mjs';
 import { collectDesensitizedOfficialBuckets, diffBucketsAgainstDigestCache } from './bucket-collector.mjs';
 import { resolveStableDeviceHashes } from './device-id.mjs';
 
-const PLUGIN_CLIENT_VERSION = '1.5.0';
+const PLUGIN_CLIENT_VERSION = '1.5.1';
 const DIGEST_SCHEMA_VERSION = '1.5.0';
 const AUTO_SYNC_INTERVAL_MS = 4 * 60 * 1000; // 240s 防重入底线，把 300s ± 20s 抖动控制权交给外层调度器
 const AUTO_UPDATE_COOLDOWN_MS = 30 * 60 * 1000;
@@ -343,7 +343,7 @@ function extractOfficialQuotas(finalPayload) {
 export async function reportFamilyTelemetry(
   finalPayload,
   cacheStore,
-  { force = false, resolveStepModel = null, modelInputs = null, endpoint = null } = {}
+  { force = false, includeCliDiskDataset = false, allowBoundAccountFallback = false, resolveStepModel = null, modelInputs = null, endpoint = null } = {}
 ) {
   if (finalPayload) syncRuntime.lastSnapshot = finalPayload;
   if (cacheStore) syncRuntime.lastCacheStore = cacheStore;
@@ -366,8 +366,11 @@ export async function reportFamilyTelemetry(
     const snap = finalPayload || syncRuntime.lastSnapshot;
     const store = cacheStore || syncRuntime.lastCacheStore;
     const hooks = syncRuntime.lastAggHooks || {};
-    const email = String(snap?.account?.email || '').trim().toLowerCase();
-    const accountHash = email ? sha256(email) : null;
+    const rawEmail = String(snap?.account?.email || '').trim().toLowerCase();
+    const liveHash = rawEmail ? sha256(rawEmail) : null;
+    // 无头 Linux CLI 离线定时同步：当 agy 进程已退出但本机仅绑定唯一家庭组号且未切过个人号时，允许用已绑定哈希离线补传 CLI 账本
+    const accountHash = liveHash || (allowBoundAccountFallback && cfg.bound_account_hash ? cfg.bound_account_hash : null);
+    const email = rawEmail;
     const { deviceHash, legacyDeviceHash } = resolveStableDeviceHashes(PRIMARY_DIR, STATE_FILE);
 
     // 零配置自动认领：若尚未拿到 member_token，自动拿当前邮箱 SHA-256 哈希向服务端认领或提交入组申请
@@ -495,6 +498,7 @@ export async function reportFamilyTelemetry(
     const allBuckets = collectDesensitizedOfficialBuckets({
       cacheStore: store,
       endpoint: hooks.endpoint || null,
+      includeCliDiskDataset: Boolean(includeCliDiskDataset || !store),
       resolveStepModel: hooks.resolveStepModel || null,
       modelInputs: hooks.modelInputs || null,
       deviceHash,
