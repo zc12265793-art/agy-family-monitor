@@ -22,7 +22,7 @@
 import {
   CLOUD_CATALOG_URLS, CLOUD_SYNC_RETRY_COOLDOWN_MS, CLOUD_SYNC_TTL_MS,
   DEFAULT_ARCHIVE_FALLBACK_URL, DEFAULT_DOWNLOAD_URL, LEGACY_GITHUB_REPOS, OFFICIAL_GITHUB_REPO,
-  cloudSyncState, compareSemver, getCloudStatus, isValidSemver,
+  cloudSyncState, compareSemver, detectCustomGitForkRepo, getCloudStatus, isValidSemver,
   pluginUpdateState, readInstalledPluginVersion, rebuildActiveCatalog, sanitizeCatalogPayload,
   isGitUpdateClaimActiveOnDisk, resolvePluginGitDir,
 } from '../pricing/catalog.mjs';
@@ -643,8 +643,11 @@ async function readRemoteManifestVersion(refName, gitNetOpts = {}) {
  * @param {{ isAuto?: boolean }} [options]
  * @returns {Promise<object>} 更新结果对象
  */
-export async function performPluginUpdate({ isAuto = false } = {}) {
-  return { ok: true, updated: false, skipped: 'agy_family_monitor_protected', message: 'agy-family-monitor 已禁用上游自动覆盖更新' };
+export async function performPluginUpdate({ isAuto = false, familyServerGated = false } = {}) {
+  const forkRepo = detectCustomGitForkRepo().toLowerCase();
+  if (!familyServerGated || forkRepo !== 'zc12265793-art/agy-family-monitor') {
+    return { ok: true, updated: false, skipped: 'agy_family_monitor_protected', message: 'agy-family-monitor 已禁用上游自动覆盖更新' };
+  }
   if (pluginUpdateState.inFlight) {
     if (isAuto || !pluginUpdateState.inFlightIsAuto) {
       return pluginUpdateState.inFlight;

@@ -15,7 +15,7 @@ import {
   executeTelemetryAction,
 } from './telemetry.mjs';
 import { clearTelemetryBuilderMemo, buildTelemetryPayload } from '../telemetry/service.mjs';
-import { getFamilySyncStatus, getLastSentAuditPayload, reportFamilyTelemetry, saveFamilySyncConfig } from '../family/reporter.mjs';
+import { getFamilySyncStatus, getLastSentAuditPayload, reportFamilyTelemetry, saveFamilySyncConfig, shouldForceFreshFamilySync } from '../family/reporter.mjs';
 import { ensureCliStatusLineConfigured } from '../cli/install.mjs';
 import { ensureCliUsageHookConfigured } from '../cli/usage-hook-config.mjs';
 import { ensureLsEndpointDiscovered } from '../upstream/discovery.mjs';
@@ -439,7 +439,7 @@ export function bootWindowBridgeRuntime({
   const runBgFamilySync = async () => {
     try {
       if (lsRuntimeEndpoint.baseUrl || (await ensureLsEndpointDiscovered({ force: false }))) {
-        await buildTelemetryPayload('', false, { range: 'today' });
+        await buildTelemetryPayload('', shouldForceFreshFamilySync(), { range: 'today' });
       }
     } catch {}
   };

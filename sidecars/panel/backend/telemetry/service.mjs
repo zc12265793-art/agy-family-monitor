@@ -1034,16 +1034,22 @@ export async function buildTelemetryPayloadInternal(
       },
     });
 
-    if (!isRemote && lsRuntimeEndpoint.addr !== 'test.invalid') {
-      try {
-        persistCliStatusSnapshot(finalPayload, Date.now(), {
-          enableCliStatusLine:
-            settings.enableCliStatusLine !== false && finalPayload?.cliStatusLine?.installed !== false,
-        });
-      } catch {
-        // 快照落盘属于旁路辅助能力，任何异常绝不阻断主遥测响应
+    if (!isTrueRemote && lsRuntimeEndpoint.addr !== 'test.invalid') {
+      if (!isRemote) {
+        try {
+          persistCliStatusSnapshot(finalPayload, Date.now(), {
+            enableCliStatusLine:
+              settings.enableCliStatusLine !== false && finalPayload?.cliStatusLine?.installed !== false,
+          });
+        } catch {
+          // 快照落盘属于旁路辅助能力，任何异常绝不阻断主遥测响应
+        }
       }
-      void reportFamilyTelemetry(finalPayload, cacheStore).catch(() => {});
+      void reportFamilyTelemetry(finalPayload, cacheStore, {
+        resolveStepModel,
+        modelInputs,
+        endpoint,
+      }).catch(() => {});
     }
   }
 

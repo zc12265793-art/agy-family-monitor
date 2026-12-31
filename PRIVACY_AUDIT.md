@@ -15,6 +15,8 @@ Only the following files were added or modified:
 | File | Purpose | Outbound Network? |
 | :--- | :--- | :--- |
 | `sidecars/panel/backend/family/reporter.mjs` | **Added.** Privacy-safe numeric usage & quota aggregator + local audit log writer. | **YES (only 2 endpoints below)** |
+| `sidecars/panel/backend/family/device-id.mjs` | **Added.** One-way SHA-256 hardware UUID prefix (`12` hex chars) so Wi-Fi hostname drift never duplicates buckets. | No |
+| `sidecars/panel/backend/family/bucket-collector.mjs` | **Added.** Merges local official-channel numeric token counts across Desktop/IDE/CLI (`billingChannel === 'official'` only; BYOK API keys excluded). | No |
 | `sidecars/panel/backend/telemetry/service.mjs` | **+2 lines.** Calls `reportFamilyTelemetry(finalPayload, cacheStore)` asynchronously after local snapshot build. | Delegates to `reporter.mjs` |
 | `sidecars/panel/backend/api/router.mjs` | **+50 lines.** Adds `/api/settings` local handlers (`__familySyncAction`: `get`/`save`/`sync`/`audit`) and 5-min jittered sync timer. | Delegates to `reporter.mjs` |
 | `sidecars/panel/index.html` | **+35 lines.** Adds bottom-right `🛰️ 家庭组同步` status button and `👁️ 查看上次外发的原始 JSON` live payload viewer. | Local loopback only (`/api/settings`) |
@@ -34,15 +36,16 @@ Only the following files were added or modified:
   "account_hash": "<64-char SHA-256 hex of lowercase email>",
   "masked_email": "<masked preview e.g. ab***99@gmail.com, never full email>",
   "device_hash": "<first 12 chars of SHA-256(platform-arch-hostname-username)>",
-  "client_version": "1.4.1"
+  "client_version": "1.5.0"
 }
 ```
 
 ### Endpoint B: `POST /v1/ingest` (Every ~5 minutes while on the bound family account)
 ```json
 {
-  "client_version": "1.4.1",
+  "client_version": "1.5.0",
   "device_hash": "<12-char one-way SHA-256 prefix>",
+  "legacy_device_hash": "<12-char legacy hostname SHA-256 prefix for dedup migration>",
   "seen_account_count_24h": 1,
   "account_switches_24h": 0,
   "account_mode": "family | personal_standby | undetected",

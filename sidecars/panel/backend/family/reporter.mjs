@@ -7,22 +7,28 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { fileURLToPath } from 'node:url';
+import { compareSemver } from '../pricing/catalog.mjs';
+import { performPluginUpdate } from '../updater/plugin-updater.mjs';
+import { collectDesensitizedOfficialBuckets, diffBucketsAgainstDigestCache } from './bucket-collector.mjs';
+import { resolveStableDeviceHashes } from './device-id.mjs';
 
-const PLUGIN_CLIENT_VERSION = '1.4.2';
+const PLUGIN_CLIENT_VERSION = '1.5.0';
+const DIGEST_SCHEMA_VERSION = '1.5.0';
 const AUTO_SYNC_INTERVAL_MS = 4 * 60 * 1000; // 240s 防重入底线，把 300s ± 20s 抖动控制权交给外层调度器
+const AUTO_UPDATE_COOLDOWN_MS = 30 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 8000;
 const DEFAULT_BILLING_START_TS = 1798110000; // 2026-12-24 19:00:00 UTC+8
 const DEFAULT_SERVER_URL = 'https://radar.19991226.loc.cc';
 
 const SELF_FILE = fileURLToPath(import.meta.url);
+const DEVICE_ID_FILE = path.resolve(path.dirname(SELF_FILE), 'device-id.mjs');
+const BUCKET_COLLECTOR_FILE = path.resolve(path.dirname(SELF_FILE), 'bucket-collector.mjs');
 const SERVICE_FILE = path.resolve(path.dirname(SELF_FILE), '..', 'telemetry', 'service.mjs');
 
 function computeCodeFingerprint() {
   try {
-    const norm = (p) => fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
-    const selfContent = norm(SELF_FILE);
-    const svcContent = fs.existsSync(SERVICE_FILE) ? norm(SERVICE_FILE) : '';
-    return sha256(`${selfContent}|${svcContent}`);
+    const norm = (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n') : '');
+    return sha256([norm(SELF_FILE), norm(DEVICE_ID_FILE), norm(BUCKET_COLLECTOR_FILE), norm(SERVICE_FILE)].join('|'));
   } catch {
     return 'unreadable';
   }
@@ -88,6 +94,8 @@ function normalizePoolKey(raw) {
   if (/claude|sonnet|opus|haiku|anthropic|gpt|codex|openai|(?:^|[-_:/\s])o[134](?:$|[-_:/\s])/.test(s)) {
     return 'Claude & GPT';
   }
+  if (/\bargon\b/.test(s)) return 'Argon';
+  if (/\bcarbon\b/.test(s)) return 'Carbon';
   return 'Gemini';
 }
 const PRIMARY_DIR = path.join(os.homedir(), '.config', 'agy-family-monitor');
@@ -98,37 +106,43 @@ const STATE_FILE = path.join(PRIMARY_DIR, 'sync-state.json');
 const LAST_SENT_FILE = path.join(PRIMARY_DIR, 'last-sent-payload.json');
 
 const sha256 = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
-let cachedStableDeviceHash = '';
-function getDeviceHash() {
-  if (cachedStableDeviceHash) return cachedStableDeviceHash;
-  const legacyHash = () => sha256(`${os.platform()}-${os.arch()}-${os.hostname()}-${os.userInfo().username}`).slice(0, 12);
-  try {
-    const st = fs.existsSync(STATE_FILE) ? JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) : {};
-    if (st && typeof st.device_id === 'string' && /^[a-f0-9]{12}$/.test(st.device_id)) {
-      cachedStableDeviceHash = st.device_id;
-      return cachedStableDeviceHash;
-    }
-    const seeded = legacyHash();
-    st.device_id = seeded;
-    fs.mkdirSync(PRIMARY_DIR, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(STATE_FILE, JSON.stringify(st, null, 2), { mode: 0o600 });
-    cachedStableDeviceHash = seeded;
-    return seeded;
-  } catch {
-    return legacyHash();
-  }
+
+function writeJsonAtomic(filePath, obj) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, filePath);
 }
 
 const syncRuntime = {
   lastAttemptMs: 0,
   lastSuccessMs: 0,
+  lastAutoUpdateCheckMs: 0,
   lastMode: 'idle',
   lastAcceptedBuckets: 0,
   lastError: null,
   inFlight: false,
   lastSnapshot: null,
-  lastCacheStore: null
+  lastCacheStore: null,
+  lastAggHooks: null,
 };
+
+export function shouldForceFreshFamilySync() {
+  const fetchedMs = Number(syncRuntime.lastSnapshot?.quotas?.meta?.fetchedAtMs || 0);
+  const now = Date.now();
+  return !fetchedMs || now - fetchedMs >= AUTO_SYNC_INTERVAL_MS || now - syncRuntime.lastSuccessMs >= AUTO_SYNC_INTERVAL_MS;
+}
+
+function maybeTriggerServerGatedUpdate(latestServerClientVer) {
+  const targetVer = String(latestServerClientVer || '').trim();
+  if (!targetVer || compareSemver(targetVer, PLUGIN_CLIENT_VERSION) <= 0) return;
+  const now = Date.now();
+  if (now - syncRuntime.lastAutoUpdateCheckMs < AUTO_UPDATE_COOLDOWN_MS) return;
+  syncRuntime.lastAutoUpdateCheckMs = now;
+  setTimeout(() => {
+    performPluginUpdate({ isAuto: true, familyServerGated: true }).catch(() => {});
+  }, 1500).unref?.();
+}
 
 export function loadFamilySyncConfig() {
   for (const p of [PRIMARY_CFG, FALLBACK_CFG]) {
@@ -244,7 +258,7 @@ function loadAndTrackAccountState(accountHash, boundHash, activeCascadeId = '', 
       for (const [cid, entry] of cacheStore.listCachedTrajectoryEntries({ shared: true })) {
         const k = String(cid || '').toLowerCase();
         if (st.conv_owners[k]) continue;
-        const entryEmail = String(entry?.accountEmail || entry?.email || '').trim().toLowerCase();
+    const entryEmail = String(entry?.accountName || entry?.accountEmail || entry?.email || '').trim().toLowerCase();
         if (entryEmail && entryEmail.includes('@')) {
           st.conv_owners[k] = { h12: sha256(entryEmail).slice(0, 12), ts: now };
         } else {
@@ -263,12 +277,15 @@ function loadAndTrackAccountState(accountHash, boundHash, activeCascadeId = '', 
   for (const [cid, info] of Object.entries(st.conv_owners)) {
     if (!info || Number(info.ts || 0) < cut30d) delete st.conv_owners[cid];
   }
+  const needsFullBackfill = st.digest_schema_ver !== DIGEST_SCHEMA_VERSION;
+  if (!st.bucket_digests || typeof st.bucket_digests !== 'object' || needsFullBackfill) {
+    st.bucket_digests = {};
+  }
   st.excluded_buckets = [...new Set(st.excluded_buckets)];
   st.last_poll_ts = now;
 
   try {
-    fs.mkdirSync(PRIMARY_DIR, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(STATE_FILE, JSON.stringify(st, null, 2), { mode: 0o600 });
+    writeJsonAtomic(STATE_FILE, st);
   } catch {}
 
   return {
@@ -276,40 +293,31 @@ function loadAndTrackAccountState(accountHash, boundHash, activeCascadeId = '', 
     switches24h: st.switches.length,
     excludedSet: new Set(st.excluded_buckets),
     convOwners: st.conv_owners,
-    lastSuccessBucketTs: Number(st.last_success_bucket_ts || 0)
+    bucketDigests: st.bucket_digests,
+    needsFullBackfill,
   };
 }
 
-function recordLastSuccessBucketTs(maxBucketTs) {
-  if (!maxBucketTs || !Number.isFinite(maxBucketTs)) return;
+function commitSyncedBucketDigests(nextDigests, pendingDigests, maxBucketTs = 0) {
   try {
     const st = fs.existsSync(STATE_FILE) ? JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) : {};
-    st.last_success_bucket_ts = Math.max(Number(st.last_success_bucket_ts || 0), Math.floor(maxBucketTs));
-    fs.mkdirSync(PRIMARY_DIR, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(STATE_FILE, JSON.stringify(st, null, 2), { mode: 0o600 });
+    st.bucket_digests = { ...nextDigests, ...pendingDigests };
+    st.digest_schema_ver = DIGEST_SCHEMA_VERSION;
+    if (maxBucketTs > 0 && Number.isFinite(maxBucketTs)) {
+      st.last_success_bucket_ts = Math.max(Number(st.last_success_bucket_ts || 0), Math.floor(maxBucketTs));
+    }
+    writeJsonAtomic(STATE_FILE, st);
   } catch {}
-}
-
-function resolve4Tier(step, modelName) {
-  const raw = String(step?.thinkingLevel || step?.reasoningEffort || '').toLowerCase().trim();
-  const fromModel = String(modelName || '').toLowerCase().match(/(?:^|[-_:(\s])(xhigh|x-high|extra[_-]?high|max|ultra|high|heavy|deep|medium|med|standard|normal|low|light|minimal|none|off)\)?$/);
-  const tag = raw || (fromModel ? fromModel[1] : '');
-  if (['xhigh', 'x-high', 'extra_high', 'extra-high', 'max', 'ultra', '4'].includes(tag)) return 'xhigh';
-  if (['high', 'heavy', 'deep', '3'].includes(tag)) return 'high';
-  if (['medium', 'med', 'standard', 'normal', '2'].includes(tag)) return 'medium';
-  if (['low', 'light', 'minimal', '1'].includes(tag)) return 'low';
-  if (['none', 'off', '0'].includes(tag)) return 'none';
-  const th = Number(step?.thinkingTokens ?? step?.thinkingOutputTokens ?? 0);
-  if (th <= 0) return 'none';
-  if (th <= 2048) return 'low';
-  if (th <= 8192) return 'medium';
-  if (th <= 24576) return 'high';
-  return 'xhigh';
 }
 
 function extractOfficialQuotas(finalPayload) {
   const q = finalPayload?.quotas;
   if (!q) return null;
+  if (q.meta) {
+    if (q.meta.isStale || q.meta.refreshFailed || q.meta.hasOfficialData === false) return null;
+    const fetchedMs = Number(q.meta.fetchedAtMs || 0);
+    if (fetchedMs > 0 && Date.now() - fetchedMs > 12 * 60 * 1000) return null;
+  }
   const pools = Array.isArray(q.pools) ? q.pools : [];
   const cleanPools = pools.filter(p => p?.isAvailable).map(p => ({
     pool_key: normalizePoolKey(p.poolKey),
@@ -332,74 +340,16 @@ function extractOfficialQuotas(finalPayload) {
   };
 }
 
-function buildDesensitizedBuckets(cacheStore, deviceHash, { sinceSec = DEFAULT_BILLING_START_TS, billingStartTs = DEFAULT_BILLING_START_TS, boundHash = '', excludedSet = new Set(), convOwners = {} } = {}) {
-  const bucketMap = new Map();
-  if (!cacheStore || typeof cacheStore.listCachedTrajectoryEntries !== 'function') return [];
-  const effectiveSinceSec = Math.max(Number(sinceSec || 0), Number(billingStartTs || DEFAULT_BILLING_START_TS));
-  const sinceMs = effectiveSinceSec * 1000;
-  const boundH12 = boundHash ? boundHash.slice(0, 12) : '';
-
-  for (const [cid, entry] of cacheStore.listCachedTrajectoryEntries({ shared: true })) {
-    const entryEmail = String(entry?.accountEmail || entry?.email || '').trim().toLowerCase();
-    const hasExplicitEntryEmail = Boolean(boundHash && entryEmail && entryEmail.includes('@'));
-    if (hasExplicitEntryEmail && sha256(entryEmail) !== boundHash) continue;
-
-    // 若无显式会话邮箱，则按 Write-Once 会话归属判定
-    const ownerInfo = convOwners[String(cid || '').toLowerCase()];
-    if (!hasExplicitEntryEmail && boundH12 && ownerInfo && ownerInfo.h12 && ownerInfo.h12 !== boundH12) continue;
-
-    const steps = Array.isArray(entry?.steps) ? entry.steps : [];
-    for (const st of steps) {
-      if (!st || st.isFailedAttemptStep || st.isCompactionStep) continue;
-      const ms = Number(st.createdAtMs || 0);
-      if (!ms || ms < sinceMs) continue;
-
-      // 显式邮箱签名判定前置：有明确邮箱签名的 step 绝不被 excludedSet 同桶误杀
-      const stepEmail = String(st.email || st.accountEmail || '').trim().toLowerCase();
-      const hasExplicitStepEmail = Boolean(boundHash && stepEmail && stepEmail.includes('@'));
-      if (hasExplicitStepEmail) {
-        if (sha256(stepEmail) !== boundHash) continue;
-      } else if (!hasExplicitEntryEmail) {
-        const tsBucketCheck = Math.floor(Math.floor(ms / 1000) / 300) * 300;
-        if (excludedSet.has(tsBucketCheck)) continue;
-      }
-
-      const tsBucket = Math.floor(Math.floor(ms / 1000) / 300) * 300;
-      const inT = Math.max(0, Math.floor(Number(st.inputTokens || 0)));
-      const outT = Math.max(0, Math.floor(Number(st.outputTokens || 0)));
-      const thT = Math.max(0, Math.floor(Number(st.thinkingTokens ?? st.thinkingOutputTokens ?? 0)));
-      const caT = Math.max(0, Math.floor(Number(st.cacheReadTokens || 0)));
-      if (inT + outT + thT + caT === 0) continue;
-
-      const rawModel = String(st.responseModel || st.modelKey || st.model || 'unknown').trim().replace(/[^a-zA-Z0-9._:/-]/g, '_').slice(0, 64) || 'unknown';
-      const tier = resolve4Tier(st, rawModel);
-      const key = `${tsBucket}|${rawModel}|${tier}`;
-      const prev = bucketMap.get(key) || {
-        device_hash: deviceHash,
-        ts_bucket: tsBucket,
-        model: rawModel,
-        thinking_tier: tier,
-        tier_source: 'explicit',
-        input_tokens: 0,
-        output_tokens: 0,
-        thinking_tokens: 0,
-        cache_read_tokens: 0,
-        request_count: 0
-      };
-      prev.input_tokens += inT;
-      prev.output_tokens += outT;
-      prev.thinking_tokens += thT;
-      prev.cache_read_tokens += caT;
-      prev.request_count += 1;
-      bucketMap.set(key, prev);
-    }
-  }
-  return [...bucketMap.values()].sort((a, b) => a.ts_bucket - b.ts_bucket);
-}
-
-export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = false } = {}) {
+export async function reportFamilyTelemetry(
+  finalPayload,
+  cacheStore,
+  { force = false, resolveStepModel = null, modelInputs = null, endpoint = null } = {}
+) {
   if (finalPayload) syncRuntime.lastSnapshot = finalPayload;
   if (cacheStore) syncRuntime.lastCacheStore = cacheStore;
+  if (resolveStepModel || modelInputs || endpoint) {
+    syncRuntime.lastAggHooks = { resolveStepModel, modelInputs, endpoint };
+  }
 
   let cfg = loadFamilySyncConfig();
   if (!cfg.enabled || !cfg.server_url) {
@@ -415,9 +365,10 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
   try {
     const snap = finalPayload || syncRuntime.lastSnapshot;
     const store = cacheStore || syncRuntime.lastCacheStore;
+    const hooks = syncRuntime.lastAggHooks || {};
     const email = String(snap?.account?.email || '').trim().toLowerCase();
     const accountHash = email ? sha256(email) : null;
-    const deviceHash = getDeviceHash();
+    const { deviceHash, legacyDeviceHash } = resolveStableDeviceHashes(PRIMARY_DIR, STATE_FILE);
 
     // 零配置自动认领：若尚未拿到 member_token，自动拿当前邮箱 SHA-256 哈希向服务端认领或提交入组申请
     if (!cfg.member_token) {
@@ -454,7 +405,6 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
           billing_start_ts: enrollData.billing_start_at || DEFAULT_BILLING_START_TS
         });
         cfg = loadFamilySyncConfig();
-        // 自动认领成功后，继续向下立即执行首次正式上报！
       } else if (enrollData.status === 'pending') {
         syncRuntime.lastMode = 'pending_approval';
         syncRuntime.lastError = null;
@@ -467,20 +417,18 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
     }
 
     const activeCid = String(snap?.activeConversation?.cascadeId || '');
-    const { seenCount24h, switches24h, excludedSet, convOwners, lastSuccessBucketTs } =
+    const { seenCount24h, switches24h, excludedSet, convOwners, bucketDigests, needsFullBackfill } =
       loadAndTrackAccountState(accountHash, cfg.bound_account_hash, activeCid, store);
 
     const postChunk = async (bodyObj) => {
       const signedBody = attachIntegrityEnvelope(cfg.member_token, bodyObj);
-      // 透明审计留档：将实际外发的完整脱敏载荷同步落盘，供成员本人及任意第三方 Agent 随时抽检核验
       try {
-        fs.mkdirSync(PRIMARY_DIR, { recursive: true, mode: 0o700 });
-        fs.writeFileSync(LAST_SENT_FILE, JSON.stringify({
+        writeJsonAtomic(LAST_SENT_FILE, {
           sent_at: new Date().toISOString(),
           endpoint: `${cfg.server_url}/v1/ingest`,
           privacy_guarantee: 'ONLY_NUMERIC_USAGE_AND_QUOTA_PCT_NO_PROMPTS_NO_CODE_NO_PATHS',
           payload: signedBody
-        }, null, 2), { mode: 0o600 });
+        });
       } catch {}
       const res = await fetch(`${cfg.server_url}/v1/ingest`, {
         method: 'POST',
@@ -495,10 +443,10 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
       });
       const data = await res.json().catch(() => ({}));
       if (res.status === 403 && data.error === 'INVALID_OR_DISABLED_MEMBER_TOKEN') {
-        // 后台重签或换机重置后自动清空本地失效 Token，下一轮自动走 /v1/auto-enroll 自愈
         saveFamilySyncConfig({ member_token: '' });
       }
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (data?.latest_client_version) maybeTriggerServerGatedUpdate(data.latest_client_version);
       return data;
     };
 
@@ -506,6 +454,7 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
       await postChunk({
         client_version: PLUGIN_CLIENT_VERSION,
         device_hash: deviceHash,
+        legacy_device_hash: legacyDeviceHash,
         seen_account_count_24h: seenCount24h,
         account_switches_24h: switches24h,
         account_mode: 'personal_standby',
@@ -522,6 +471,7 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
       await postChunk({
         client_version: PLUGIN_CLIENT_VERSION,
         device_hash: deviceHash,
+        legacy_device_hash: legacyDeviceHash,
         seen_account_count_24h: seenCount24h,
         account_switches_24h: switches24h,
         account_mode: 'undetected',
@@ -534,30 +484,40 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
       return { ok: true, mode: 'undetected', accepted_buckets: 0, has_official_quotas: false };
     }
 
-    // 邮箱哈希严格匹配家庭组账号：增量拉取（日常回看上次成功桶前 10 分钟，force 回溯 30 天并分页上传）
     const officialQuotas = extractOfficialQuotas(snap);
     const nowSec = Math.floor(Date.now() / 1000);
     const billingStartTs = cfg.billing_start_ts || DEFAULT_BILLING_START_TS;
-    const sinceSec = force
+    const isFullScan = Boolean(force || needsFullBackfill);
+    const sinceSec = isFullScan
       ? Math.max(nowSec - 30 * 86400, billingStartTs)
-      : (lastSuccessBucketTs > 0 ? Math.max(lastSuccessBucketTs - 600, billingStartTs) : Math.max(nowSec - 7 * 86400, billingStartTs));
+      : Math.max(nowSec - 7 * 86400, billingStartTs);
 
-    const allBuckets = buildDesensitizedBuckets(store, deviceHash, {
+    const allBuckets = collectDesensitizedOfficialBuckets({
+      cacheStore: store,
+      endpoint: hooks.endpoint || null,
+      resolveStepModel: hooks.resolveStepModel || null,
+      modelInputs: hooks.modelInputs || null,
+      deviceHash,
       sinceSec,
       billingStartTs,
       boundHash: cfg.bound_account_hash || accountHash,
       excludedSet,
-      convOwners
+      convOwners,
+      nowMs: Date.now(),
+    });
+    const { toUpload, nextDigests, pendingDigests } = diffBucketsAgainstDigestCache(allBuckets, bucketDigests, {
+      forceAll: isFullScan,
+      nowSec,
     });
 
     const BATCH_SIZE = 800;
     let totalAccepted = 0;
     const chunks = [];
-    if (allBuckets.length === 0) {
+    if (toUpload.length === 0) {
       chunks.push([]);
     } else {
-      for (let i = 0; i < allBuckets.length; i += BATCH_SIZE) {
-        chunks.push(allBuckets.slice(i, i + BATCH_SIZE));
+      for (let i = 0; i < toUpload.length; i += BATCH_SIZE) {
+        chunks.push(toUpload.slice(i, i + BATCH_SIZE));
       }
     }
 
@@ -566,21 +526,19 @@ export async function reportFamilyTelemetry(finalPayload, cacheStore, { force = 
       const data = await postChunk({
         client_version: PLUGIN_CLIENT_VERSION,
         device_hash: deviceHash,
+        legacy_device_hash: legacyDeviceHash,
         seen_account_count_24h: seenCount24h,
         account_switches_24h: switches24h,
         account_mode: 'family',
         account_hash: accountHash,
-        ...(isLast ? { official_quotas: officialQuotas } : {}),
+        ...(isLast && officialQuotas ? { official_quotas: officialQuotas } : {}),
         buckets: chunks[idx]
       });
       totalAccepted += Number(data.accepted_buckets || 0);
     }
 
-    // 仅在真正有数据桶入库时推进增量游标，防止冷启动 cacheStore 未就绪时把游标推到 now 吞掉前 7 天历史
-    if (allBuckets.length > 0) {
-      const maxTs = allBuckets[allBuckets.length - 1].ts_bucket;
-      recordLastSuccessBucketTs(maxTs);
-    }
+    const maxTs = allBuckets.length > 0 ? allBuckets[allBuckets.length - 1].ts_bucket : 0;
+    commitSyncedBucketDigests(nextDigests, pendingDigests, maxTs);
 
     syncRuntime.lastSuccessMs = Date.now();
     syncRuntime.lastMode = 'family';
